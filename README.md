@@ -23,6 +23,27 @@ https://hrseinvoice.onrender.com
 - `GET /invoice/:billNo`
 - `GET /invoice/:billNo/cheques`
 - `GET /health`
+- `GET /api/settings`
+- `PUT /api/settings` with `{ "duplicateErrorEnabled": true }` or `false`
+
+## Import response rules
+
+`POST /api/InvoiceHub/ImportInvoiceJsonData` checks `FolioInfo.TotalInfo.TotalNet` (inside `JsonData`):
+
+Checks run in this order:
+
+| Condition | HTTP / StatusCode | ErrorCode | FiscalFolioNo | Message |
+|---|---|---|---|---|
+| BillNo already accepted (only when the duplicate error is ON) | 201 | 2 | `null` | `Hóa đơn <BillNo> đã tồn tại!` |
+| TotalNet > 0 | 200 | 1 | `EIMS-<BillNo>` | `Hóa đơn <BillNo> được tạo thành công!` |
+| TotalNet <= 0 | 400 | 2 | `null` | `Hóa đơn <BillNo> không được tạo do không có dịch vụ nào!` |
+| TotalNet missing / not numeric, or invalid JSON | 400 | 99 | `null` | `Malformed schema structure processing exception: ...` |
+
+`Result` repeats `Message` with ` (Result field)` appended (it is `null` for ErrorCode 99). Every received payload is still cached on the dashboard.
+
+A BillNo counts as a duplicate only if an earlier post was accepted and that entry is still in the live cache. Rejected or malformed bills can be resent. Deleting the accepted bill on the dashboard, or restarting the server, lets the same BillNo be accepted again.
+
+The **Duplicate BillNo error** switch on the dashboard turns this check on or off for the whole server. When it is OFF, a repeated BillNo is processed as a new bill: the TotalNet rules still apply and an accepted repeat gets the same `EIMS-<BillNo>`. The setting is kept in memory and returns to ON whenever the server restarts.
 
 ## Deploy
 

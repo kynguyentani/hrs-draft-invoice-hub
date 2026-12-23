@@ -12,6 +12,9 @@ app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 const invoiceStore = new Map();
 const dashboardClients = new Set();
 
+// When true, re-posting an already accepted BillNo returns the duplicate error.
+let duplicateErrorEnabled = true;
+
 function notifyDashboardClients(event) {
     const message = `data: ${JSON.stringify(event)}\n\n`;
     for (const client of dashboardClients) {
@@ -242,29 +245,91 @@ app.post('/api/InvoiceHub/ImportInvoiceJsonData', (express.json()), (req, res) =
             || payload?.FolioInfo?.FolioHeaderInfo?.BillNo
             || `MOCK-${Date.now()}`;
         
-        // Cache each inbound payload as its own transaction, even when BillNo repeats.
         const displayBillNo = billNo.toString();
+
+        // A BillNo already accepted (and still in the live cache) is a duplicate.
+        const isDuplicate = [...invoiceStore.values()].some(r => r.accepted && r.billNo === displayBillNo);
+
+        // Cache each inbound payload as its own transaction, even when BillNo repeats.
         const billKey = createInvoiceStoreKey(displayBillNo);
-        invoiceStore.set(billKey, {
+        const record = {
             billNo: displayBillNo,
             timestamp: new Date().toLocaleTimeString(),
-            data: payload
-        });
+            data: payload,
+            accepted: false
+        };
+        invoiceStore.set(billKey, record);
 
         console.log(`[\x1b[32mSUCCESS\x1b[0m] Cached BillNo: \x1b[33m${displayBillNo}\x1b[0m globally as \x1b[36m${billKey}\x1b[0m [Folio Records: ${getPostings(payload).length}]`);
         notifyDashboardClients({ type: 'invoice-received', billNo: billKey, displayBillNo, isNew: true });
 
+        if (isDuplicate && !duplicateErrorEnabled) {
+            console.log(`[\x1b[33mDUPLICATE\x1b[0m] BillNo: \x1b[33m${displayBillNo}\x1b[0m was already accepted; duplicate error is OFF, processing as a new bill`);
+        }
+
+        if (isDuplicate && duplicateErrorEnabled) {
+            const message = `Hóa đơn ${displayBillNo} đã tồn tại!`;
+            console.log(`[\x1b[31mDUPLICATE\x1b[0m] BillNo: \x1b[33m${displayBillNo}\x1b[0m was already accepted`);
+            return res.status(201).json({
+                Version: "1.0.0.0",
+                FiscalFolioNo: null,
+                StatusCode: 201,
+                IsError: true,
+                Message: message,
+                Result: `${message} (Result field)`,
+                ErrorCode: 2
+            });
+        }
+
+        // Evaluate TotalInfo.TotalNet to decide the emulated eIMS reply.
+        const rawTotalNet = payload?.FolioInfo?.TotalInfo?.TotalNet ?? payload?.TotalInfo?.TotalNet;
+        const totalNet = parseFloat(rawTotalNet);
+
+        if (rawTotalNet === undefined || rawTotalNet === null || rawTotalNet === '' || !Number.isFinite(totalNet)) {
+            console.log(`[\x1b[31mMALFORMED\x1b[0m] BillNo: \x1b[33m${displayBillNo}\x1b[0m has no numeric TotalInfo.TotalNet (value: ${rawTotalNet})`);
+            return res.status(400).json({
+                Version: "1.0.0.0",
+                FiscalFolioNo: null,
+                StatusCode: 400,
+                IsError: true,
+                Message: "Malformed schema structure processing exception: TotalInfo.TotalNet is missing or not numeric",
+                Result: null,
+                ErrorCode: 99
+            });
+        }
+
+        if (totalNet <= 0) {
+            const message = `Hóa đơn ${displayBillNo} không được tạo do không có dịch vụ nào!`;
+            console.log(`[\x1b[31mREJECTED\x1b[0m] BillNo: \x1b[33m${displayBillNo}\x1b[0m TotalNet=${totalNet}`);
+            return res.status(400).json({
+                Version: "1.0.0.0",
+                FiscalFolioNo: null,
+                StatusCode: 400,
+                IsError: true,
+                Message: message,
+                Result: `${message} (Result field)`,
+                ErrorCode: 2
+            });
+        }
+
+        record.accepted = true;
+        const message = `Hóa đơn ${displayBillNo} được tạo thành công!`;
+        console.log(`[\x1b[32mACCEPTED\x1b[0m] BillNo: \x1b[33m${displayBillNo}\x1b[0m TotalNet=${totalNet}`);
         res.json({
+            Version: "1.0.0.0",
+            FiscalFolioNo: `EIMS-${displayBillNo}`,
             StatusCode: 200,
             IsError: false,
-            Message: `E-invoice is created.`,
-            Result: displayBillNo || "EINVOICE",
-            ErrorCode: 0
+            Message: message,
+            Result: `${message} (Result field)`,
+            ErrorCode: 1
         });
 
     } catch (err) {
         console.error(`[\x1b[31mERROR\x1b[0m] Parsing error structural failure:`, err.message);
         res.status(400).json({
+            Version: "1.0.0.0",
+            FiscalFolioNo: null,
             StatusCode: 400,
             IsError: true,
             Message: `Malformed schema structure processing exception: ${err.message}`,
@@ -289,6 +354,27 @@ app.get('/api/dashboard/events', (req, res) => {
         clearInterval(keepAlive);
         dashboardClients.delete(res);
     });
+});
+
+app.get('/api/settings', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ duplicateErrorEnabled });
+});
+
+app.put('/api/settings', (req, res) => {
+    const enabled = req.body?.duplicateErrorEnabled;
+    if (typeof enabled !== 'boolean') {
+        return res.status(400).json({
+            StatusCode: 400,
+            IsError: true,
+            Message: 'duplicateErrorEnabled must be true or false.'
+        });
+    }
+
+    duplicateErrorEnabled = enabled;
+    console.log(`[\x1b[36mSETTINGS\x1b[0m] Duplicate BillNo error is ${enabled ? 'ON' : 'OFF'}`);
+    notifyDashboardClients({ type: 'settings-changed', duplicateErrorEnabled });
+    res.json({ duplicateErrorEnabled });
 });
 
 app.delete('/api/invoices', (req, res) => {
@@ -547,8 +633,9 @@ app.get('/', (req, res) => {
             min-height:62px;
             display:flex;
             align-items:center;
-            gap:12px;
-            padding:0 18px;
+            flex-wrap:wrap;
+            gap:10px 12px;
+            padding:10px 18px;
             border-bottom:1px solid var(--border);
             background:var(--panel);
         }
@@ -573,7 +660,48 @@ app.get('/', (req, res) => {
             font:700 10px var(--mono);
             text-transform:uppercase;
         }
-        .toolbar-updated { margin-left:auto; color:var(--muted); font-size:11px; white-space:nowrap; }
+        .duplicate-toggle {
+            display:inline-flex;
+            align-items:center;
+            gap:9px;
+            margin-left:auto;
+            margin-right:8px;
+            color:var(--text-soft);
+            font-size:11px;
+            font-weight:650;
+            white-space:nowrap;
+            cursor:pointer;
+        }
+        .duplicate-toggle input {
+            appearance:none;
+            position:relative;
+            width:36px;
+            height:20px;
+            margin:0;
+            flex:0 0 auto;
+            border:1px solid var(--border-bright);
+            border-radius:10px;
+            background:#101722;
+            cursor:pointer;
+            transition:background .16s ease,border-color .16s ease;
+        }
+        .duplicate-toggle input::before {
+            content:'';
+            position:absolute;
+            top:3px;
+            left:3px;
+            width:12px;
+            height:12px;
+            border-radius:50%;
+            background:var(--muted);
+            transition:background .16s ease,transform .16s ease;
+        }
+        .duplicate-toggle input:checked { border-color:var(--green); background:rgba(69,217,154,.16); }
+        .duplicate-toggle input:checked::before { background:var(--green); transform:translateX(16px); }
+        .duplicate-toggle input:disabled { cursor:wait; opacity:.5; }
+        .toggle-state { min-width:24px; color:var(--muted); font:700 11px var(--mono); }
+        .duplicate-toggle input:checked + .toggle-state { color:var(--green); }
+        .toolbar-updated { color:var(--muted); font-size:11px; white-space:nowrap; }
         .toolbar-updated strong { color:var(--text-soft); font-weight:650; font-variant-numeric:tabular-nums; }
         .bulk-actions {
             display:flex;
@@ -854,6 +982,11 @@ app.get('/', (req, res) => {
                         <span>Delete selected</span>
                     </button>
                 </div>
+                <label class="duplicate-toggle" title="ON: re-posting an accepted BillNo returns error 201. OFF: it is processed as a new bill.">
+                    <span>Duplicate BillNo error</span>
+                    <input type="checkbox" role="switch" id="duplicateErrorToggle" autocomplete="off" onchange="saveDuplicateError(this)"${duplicateErrorEnabled ? ' checked' : ''}>
+                    <span class="toggle-state" id="duplicateErrorState" aria-hidden="true">${duplicateErrorEnabled ? 'ON' : 'OFF'}</span>
+                </label>
                 <span class="toolbar-updated">Updated <strong>${escapeHtml(lastReceived)}</strong></span>
             </div>
             <div class="table-scroll">
@@ -1071,12 +1204,49 @@ app.get('/', (req, res) => {
             }
         });
 
+        function showDuplicateError(enabled) {
+            document.getElementById('duplicateErrorToggle').checked = enabled;
+            document.getElementById('duplicateErrorState').textContent = enabled ? 'ON' : 'OFF';
+        }
+
+        async function saveDuplicateError(toggle) {
+            const enabled = toggle.checked;
+            toggle.disabled = true;
+            try {
+                const response = await fetch('/api/settings', {
+                    method:'PUT',
+                    headers:{ 'Content-Type':'application/json' },
+                    body:JSON.stringify({ duplicateErrorEnabled: enabled })
+                });
+                const result = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(result.Message || 'Unable to save this setting.');
+                showDuplicateError(enabled);
+                showDashboardToast('Duplicate BillNo error is ' + (enabled ? 'ON.' : 'OFF.'));
+            } catch (error) {
+                showDuplicateError(!enabled);
+                showDashboardToast(error.message || 'Unable to save this setting.', true);
+            } finally {
+                toggle.disabled = false;
+            }
+        }
+
         const dashboardEvents = new EventSource('/api/dashboard/events');
+        // Re-read the setting on every (re)connect: a server restart resets it.
+        dashboardEvents.onopen = async () => {
+            try {
+                const response = await fetch('/api/settings');
+                if (response.ok) showDuplicateError((await response.json()).duplicateErrorEnabled);
+            } catch (error) {
+                console.warn('Unable to refresh the duplicate BillNo setting.');
+            }
+        };
         dashboardEvents.onmessage = event => {
             try {
                 const update = JSON.parse(event.data);
                 if (update.type === 'invoice-received') {
                     window.location.reload();
+                } else if (update.type === 'settings-changed') {
+                    showDuplicateError(update.duplicateErrorEnabled);
                 }
             } catch (error) {
                 console.warn('Ignored an invalid dashboard update event.');
